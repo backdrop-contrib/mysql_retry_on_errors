@@ -2,118 +2,109 @@ MySQL Retry on Errors
 =====================
 
 Under certain conditions, Backdrop can throw fatal database errors/exceptions on sites
-with lots of concurrent editing or during complex batch operations. The easiest solution is simply to have
-the database wait a brief period, and then retry the query.
+with lots of concurrent editing or during complex batch operations. The most common example is a deadlock, where 
+two people save something at the same moment and the database has to cancel one of them.
 
-This project contains a modified MySQL/MariaDB database driver for Backdrop, which will tell Backdrop to automatically
-retry a query (after a random brief delay) if it encounters a database error such as a deadlock condition or 
-wait timeout. If after a set number of attempts the error still persists, Backdrop will fall back to its default 
-behavior and throw the fatal error/exception.
+When that happens while saving, this module waits a brief (random) period and then retries the entire save. The user 
+normally never notices. If the error still persists after a set number of attempts, Backdrop will fall back to its 
+default behavior and throw the fatal error/exception.
 
 **If you have never experienced this type of problem, you do not need this project.**
 
 
-## What Gets Retried (and What Doesn't)
-
-A query is only retried if doing so cannot lose data:
-
-| Error | Outside a transaction | Inside a transaction |
-|---|---|---|
-| 1213 (deadlock) | Retried | **Never retried** |
-| 1205 (wait timeout) | Retried | Retried, unless the server has `innodb_rollback_on_timeout` turned on |
-| 1412 (table structure modified) | Retried | Retried |
-| Any other code you add | Retried | **Never retried** |
-
-On a deadlock, MySQL/MariaDB rolls back the *entire* transaction, not just the query which failed. Retrying only 
-that query would succeed, but everything saved earlier in the same transaction would be silently lost. In that 
-case the exception is thrown as usual, so that the whole operation fails and can be tried again. 
-
-Saving a node (or any other entity) happens inside a transaction, so **a deadlock while saving a node will still 
-result in an error.**
-
-**Earlier versions of this module did retry deadlocks inside a transaction.** If you are using a copy from before 
-this change, please update it. If you copied the files into core (instead of using a symlink), be sure to copy them again.
-
-
 ## Installation
 
+Install and enable the module as normal.
 
-This project takes a little more effort than a normal module to get working.
+To see if it is working, visit admin/reports/status and look for "MySQL Retry on Errors". It lists the types of 
+entities which are covered.
 
-First, install and enable the module as normal.
-
-Next, you must either copy the module's "database/mysql_retry_on_errors" directory into core, or, create
-a symlink to it like so (in linux):
-
-`ln -s /backdrop_site/modules/mysql_retry_on_errors/database/mysql_retry_on_errors /backdrop_site/core/includes/database/mysql_retry_on_errors`
-
-Either way, you should end up with the following files at the following locations:
-
-* core/includes/database/mysql_retry_on_errors/database.inc
-* core/includes/database/mysql_retry_on_errors/install.inc
-* core/includes/database/mysql_retry_on_errors/query.inc
-* core/includes/database/mysql_retry_on_errors/schema.inc
-
-If you are in a Windows environment, you can create something very similar to a symlink using the "MKLINK /J" command.
+If you ever want to remove this module, be sure to disable it before you delete its files.
 
 
-## Configuration and Settings
+## What Gets Retried (and What Doesn't)
+
+Saving any of the following is retried, no matter if it was from a form or from another module's code:
+
+* Content (nodes)
+* Users
+* Comments
+* Files
+* Taxonomy terms
+* Entities from other modules, if they use Backdrop's default class for saving (EntityDatabaseStorageController)
+
+These are the database errors which cause a retry:
+
+* 1213 = deadlock
+* 1205 = wait timeout
+* 1412 = table structure being modified while trying to access
+
+The following are **not** retried:
+
+* **Lost connections** (2006 and 2013). Backdrop does not reconnect, and there is no way to know if the save actually 
+  went through.
+* **Saves which are part of a larger transaction** (started by another module's code). Starting over only part of a 
+  transaction could lose data.
+* **Users with a newly uploaded picture.** The file gets moved during the save, and that cannot be done twice.
+* **Deleting**, and any other queries which a module runs directly.
+* Entities whose saving is handled by another module's own class.
 
 
-Next, you must edit your settings.php file and tell it to use the new database driver, as well as configure
-a few settings.
+## Things to Know
 
-Add the following just after your $database array is set up:
+**Other modules' code may run more than once.** The database undoes a failed save completely, but it cannot undo 
+things which happen outside of the database. For example, if one of your modules sends an email whenever content is 
+saved, a retry might send that email twice.
+
+**A wait timeout can take a while.** Error 1205 only happens after the server has already waited for 
+`innodb_lock_wait_timeout` seconds (50 by default), and every retry can wait that long again. With 3 retries, a page 
+could take more than 3 minutes to fail.
+
+
+## Optional Settings
+
+The defaults should be fine for most sites. If you would like to change them, add any of the following to 
+your settings.php file:
 
 ```
-/**
- * The following settings are for setting up the mysql_retry_on_errors database driver.
- * Note the following database error codes:
- * - 1213 = deadlock
- * - 1205 = wait timeout
- * - 1412 = table structure being modified while trying to access
- * Do not add 2006 (mysql has gone away) or 2013 (lost connection). The driver does
- * not reconnect, so the retries would fail as well.
- */
-
-$database['driver'] = 'mysql_retry_on_errors';  // comment-out to use default mysql driver
 $settings['mysql_retry_on_errors'] = array(
   'max_retries' => 3,
-  'retry_on_error_codes' => array(1213, 1205, 1412), 
+  'retry_on_error_codes' => array(1213, 1205, 1412),  // any other codes are ignored
   'min_delay' => 100,  // in milliseconds
   'max_delay' => 1000,  // in milliseconds (anything over 2000 will be capped at 2000)
 );
 ```
 
-If saving this immediately breaks your site, comment out the `$database['driver']` line, and 
-visit admin/reports/status to check for issues. Mostly commonly the problem will be that
-the new driver files could not be found.
 
-
-Note: a wait timeout (1205) only happens after the server has already waited for `innodb_lock_wait_timeout` seconds
-(50 by default), and every retry can wait that long again. With 3 retries, a page could take more than 3 minutes to fail.
-
-
-## Usage and Seeing if it Works
-
-If all goes well, there is nothing further you need to do. Any time a query runs into one of the specified
-error codes, it will retry after a short random delay, and log the event.
-
-To make sure retry events are logged, visit admin/config/development/logging and make sure "Debug" is also selected.
+## Logging
 
 In your watchdog (admin/reports/dblog) retry attempts will be logged as type "mysql_retry_on_errors".
 
-
-## Updating Backdrop Core
-
-Unfortunately, because this is a modification to Backdrop's core directory structure, you might have to 
-re-copy or re-create the symlink after updating core.
+Backdrop also logs an error of its own for every failed attempt, under the type of entity (for example, "node"). If 
+there is a retry logged right after it, and no more errors after that, then the save went through.
 
 
-## Future Plans to Make it Easier
+## Upgrading from an Earlier Version
+
+Earlier versions of this module used a custom database driver. It is no longer needed, and the first versions of it 
+could lose data after a deadlock, so please stop using it:
+
+1. Update the module's files, then run update.php.
+2. In your settings.php file, remove this line: `$database['driver'] = 'mysql_retry_on_errors';`
+3. Make sure your site still works. Then, delete "mysql_retry_on_errors" from your core/includes/database directory.
+
+Be sure to do them in that order, because your site will not load if settings.php asks for a driver which is not there.
+
+You may keep your `$settings['mysql_retry_on_errors']` array. The driver's files are still included with this module, 
+but only so that existing sites keep working until they have completed these steps.
+
+Note: the driver could also retry single queries which were not part of a save. This module no longer does that.
+
+
+## Future Plans
 
 A PR will be submitted to add this retry logic into Backdrop's core code.  If that is accepted, this project will
-become obsolete, and there will be no need to worry about what to do after future Backdrop core updates.
+become obsolete.
 
 See this issue for updates: https://github.com/backdrop/backdrop-issues/issues/7092
 

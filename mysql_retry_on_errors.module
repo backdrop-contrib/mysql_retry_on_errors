@@ -1,56 +1,102 @@
 <?php
 
 
+/**
+ * Implements hook_autoload_info().
+ * 
+ * Each class has its own file, because the class it extends is only available if that core module is enabled.
+ */
+function mysql_retry_on_errors_autoload_info() {
+  return array(
+    'MysqlRetryOnErrorsSaveTrait' => 'includes/mysql_retry_on_errors.trait.inc',
+    'MysqlRetryOnErrorsNodeStorageController' => 'includes/mysql_retry_on_errors.node.inc',
+    'MysqlRetryOnErrorsUserStorageController' => 'includes/mysql_retry_on_errors.user.inc',
+    'MysqlRetryOnErrorsCommentStorageController' => 'includes/mysql_retry_on_errors.comment.inc',
+    'MysqlRetryOnErrorsFileStorageController' => 'includes/mysql_retry_on_errors.file.inc',
+    'MysqlRetryOnErrorsTaxonomyTermController' => 'includes/mysql_retry_on_errors.taxonomy.inc',
+    'MysqlRetryOnErrorsEntityStorageController' => 'includes/mysql_retry_on_errors.entity.inc',
+  );
+}
+
+
+/**
+ * Returns the core classes which save entities, and the class we use in place of each.
+ */
+function mysql_retry_on_errors_controller_classes() {
+  return array(
+    'NodeStorageController' => 'MysqlRetryOnErrorsNodeStorageController',
+    'UserStorageController' => 'MysqlRetryOnErrorsUserStorageController',
+    'CommentStorageController' => 'MysqlRetryOnErrorsCommentStorageController',
+    'FileStorageController' => 'MysqlRetryOnErrorsFileStorageController',
+    'TaxonomyTermController' => 'MysqlRetryOnErrorsTaxonomyTermController',
+    // Used as-is by some contributed modules.
+    'EntityDatabaseStorageController' => 'MysqlRetryOnErrorsEntityStorageController',
+  );
+}
+
+
+/**
+ * Implements hook_entity_info_alter().
+ * 
+ * This is what puts our retry logic to use. If another module has already replaced one of core's classes with its own,
+ * we leave it alone.
+ */
+function mysql_retry_on_errors_entity_info_alter(&$entity_info) {
+  $classes = mysql_retry_on_errors_controller_classes();
+  
+  foreach ($entity_info as $entity_type => $info) {
+    $core_class = $info['controller class'] ?? '';
+    if (isset($classes[$core_class]) && class_exists($classes[$core_class])) {
+      $entity_info[$entity_type]['controller class'] = $classes[$core_class];
+    }
+  }
+}
+
+
+/**
+ * Implements hook_requirements().
+ */
 function mysql_retry_on_errors_requirements($phase) {
-  $requirements = [];
+  $requirements = array();
   
   if ($phase === 'runtime') {
-
-
-    // Has the user correctly created a symlink for the files?
-    $bool_files_correct = TRUE;
-    if (!file_exists(BACKDROP_ROOT . "/core/includes/database/mysql_retry_on_errors/database.inc")) $bool_files_correct = FALSE;
-    if (!file_exists(BACKDROP_ROOT . "/core/includes/database/mysql_retry_on_errors/install.inc")) $bool_files_correct = FALSE;
-    if (!file_exists(BACKDROP_ROOT . "/core/includes/database/mysql_retry_on_errors/query.inc")) $bool_files_correct = FALSE;
-    if (!file_exists(BACKDROP_ROOT . "/core/includes/database/mysql_retry_on_errors/schema.inc")) $bool_files_correct = FALSE;
     
-    if ($bool_files_correct == FALSE) {
-      $requirements['mysql_retry_on_errors_driver_file_loc'] = array(
-        'title' => t('MySQL Retry on Errors driver - File locations'),
-        'value' => t('Invalid'),
-        'description' => t('In order to use the mysql_retry_on_errors driver, you must either copy or set up a symlink under /core/includes/database. See this module\'s README.md file for complete instructions.'),
-        'severity' => REQUIREMENT_ERROR,
-      );
+    // Which types of entities are using our classes?
+    $labels = array();
+    foreach (entity_get_info() as $info) {
+      if (in_array($info['controller class'] ?? '', mysql_retry_on_errors_controller_classes(), TRUE)) {
+        $labels[] = $info['label'];
+      }
     }
-    else {
-      $requirements['mysql_retry_on_errors_driver_file_loc'] = array(
-        'title' => t('MySQL Retry on Errors driver - File locations'),
-        'value' => t('Valid'),        
+    
+    if ($labels) {
+      $requirements['mysql_retry_on_errors'] = array(
+        'title' => t('MySQL Retry on Errors'),
+        'value' => t('Active'),
+        'description' => t('Saves are retried for: @labels.', array('@labels' => implode(', ', $labels))),
         'severity' => REQUIREMENT_OK,
       );
     }
-
-    
-    $info = Database::getConnectionInfo();
-    $driver = $info['default']['driver'] ?? '';
-    
-    if ($driver !== 'mysql_retry_on_errors') {
-      $requirements['mysql_retry_on_errors_driver'] = array(
-        'title' => t('MySQL Retry on Errors driver'),
-        'value' => t('Not enabled'),
-        'description' => t('The mysql_retry_on_errors database driver is not active. To enable automatic retry logic, update your $databases setting in settings.php to use the "mysql_retry_on_error" driver. See this module\'s README.md file for complete instructions.'),
+    else {
+      $requirements['mysql_retry_on_errors'] = array(
+        'title' => t('MySQL Retry on Errors'),
+        'value' => t('Not active'),
+        'description' => t('No saves are being retried. Try clearing all caches.'),
         'severity' => REQUIREMENT_WARNING,
       );
     }
-    else {
-      $requirements['mysql_retry_on_errors_driver'] = [
-        'title' => t('MySQL Retry on Errors driver'),
-        'value' => t('Enabled'),
-        'severity' => REQUIREMENT_OK,
-      ];
+    
+    // Is the site still using the database driver from earlier versions of this module?
+    $connection_info = Database::getConnectionInfo();
+    if (($connection_info['default']['driver'] ?? '') === 'mysql_retry_on_errors') {
+      $requirements['mysql_retry_on_errors_driver'] = array(
+        'title' => t('MySQL Retry on Errors - Old database driver'),
+        'value' => t('Still in use'),
+        'description' => t('This module no longer needs its own database driver, and early versions of the driver could lose data after a deadlock. See "Upgrading from an Earlier Version" in this module\'s README.md file for how to stop using it.'),
+        'severity' => REQUIREMENT_WARNING,
+      );
     }
   }
   
   return $requirements;
 }
-
