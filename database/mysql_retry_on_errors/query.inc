@@ -115,7 +115,7 @@ class InsertQuery_mysql_retry_on_errors extends InsertQuery {
  *
  * @todo Remove in Backdrop 2.x.
  */
-class TruncateQuery_mysql extends TruncateQuery { }
+class TruncateQuery_mysql_retry_on_errors extends TruncateQuery { }
 
 /**
  * @} End of "addtogroup database".

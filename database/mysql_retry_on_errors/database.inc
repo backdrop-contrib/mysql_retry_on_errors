@@ -28,6 +28,13 @@ class DatabaseConnection_mysql_retry_on_errors extends DatabaseConnection {
   protected $utf8mb4Supported;
 
   /**
+   * Result of isRollbackOnTimeout(), or NULL if we have not asked the server yet.
+   *
+   * @var boolean|null
+   */
+  protected $rollbackOnTimeout = NULL;
+
+  /**
    * Constructs a MySQL-based DatabaseConnection.
    */
   public function __construct(array $connection_options = array()) {
@@ -210,6 +217,8 @@ class DatabaseConnection_mysql_retry_on_errors extends DatabaseConnection {
   /**
    * This overrides the parent query function, but allows us to retry the query if we receive certain mysql/mariadb errors.
    * 
+   * A query is only retried if that cannot lose data. See isSafeToRetry().
+   * 
    * {@inheritDoc}
    * @see DatabaseConnection::query()
    */
@@ -238,6 +247,8 @@ class DatabaseConnection_mysql_retry_on_errors extends DatabaseConnection {
     if ($max_delay > 2_000_000) {
       $max_delay = 2_000_000;
     }
+    // mt_rand() throws an error of its own if min is more than max.
+    $min_delay = min($min_delay, $max_delay);
     
     
     $attempt = 0;
@@ -251,7 +262,7 @@ class DatabaseConnection_mysql_retry_on_errors extends DatabaseConnection {
         
         $bool_retryable = in_array($mysql_code, $retry_on_error_codes, TRUE);
         
-        if (!$bool_retryable || !$this->inTransaction() || $attempt >= $max_retries) {
+        if (!$bool_retryable || $attempt >= $max_retries || !$this->isSafeToRetry($mysql_code)) {
           throw $e;
         }
         
@@ -276,6 +287,72 @@ class DatabaseConnection_mysql_retry_on_errors extends DatabaseConnection {
     
     
   } // function query
+  
+  
+  /**
+   * Determines if the query which just failed may be run again by itself.
+   * 
+   * Outside of a transaction, a query which failed with a deadlock or timeout has changed nothing, so it is safe to
+   * simply run it again.
+   * 
+   * Inside of a transaction, it depends on what the database did with the queries which came BEFORE it. On a deadlock
+   * (1213), InnoDB rolls back the entire transaction, not only the query which failed. If we were to retry just that
+   * query, it would succeed, no one would see an error, and everything saved earlier in the transaction would be lost.
+   * So, we have to let the exception through. Whoever started the transaction can then roll back, or start over.
+   * 
+   * Note: PDO cannot tell us if the transaction is still there. Its inTransaction() still returns TRUE after a deadlock.
+   * 
+   * @param int $mysql_code
+   *   The mysql/mariadb error code.
+   * 
+   * @return bool
+   */
+  protected function isSafeToRetry($mysql_code) {
+    
+    // The first check is for Backdrop's own transactions. The second also finds the ones which were started
+    // with a plain "START TRANSACTION" query.
+    if (!$this->inTransaction() && !$this->pdo->inTransaction()) {
+      return TRUE;
+    }
+    
+    // Lock wait timeout. By default, only the query itself is rolled back, but the server can be set up to roll back
+    // the entire transaction.
+    if ($mysql_code === 1205) {
+      return !$this->isRollbackOnTimeout();
+    }
+    
+    // Table structure was modified. Only the query itself failed.
+    if ($mysql_code === 1412) {
+      return TRUE;
+    }
+    
+    // Deadlock (1213), lost connection, or any code we don't know about.
+    return FALSE;
+    
+  } // function isSafeToRetry
+  
+  
+  /**
+   * Determines if the server rolls back the entire transaction on a lock wait timeout (innodb_rollback_on_timeout).
+   * 
+   * This can only be changed by restarting the server, so we ask once per connection. If we can't find out, we assume
+   * that it does, meaning we do not retry.
+   * 
+   * @return bool
+   */
+  protected function isRollbackOnTimeout() {
+    if ($this->rollbackOnTimeout === NULL) {
+      $this->rollbackOnTimeout = TRUE;
+      try {
+        $value = $this->pdo->query('SELECT @@innodb_rollback_on_timeout')->fetchColumn();
+        $this->rollbackOnTimeout = ((string) $value !== '0');
+      }
+      catch (PDOException $e) {
+        // Leave it at TRUE.
+      }
+    }
+    return $this->rollbackOnTimeout;
+  }
   
   
   

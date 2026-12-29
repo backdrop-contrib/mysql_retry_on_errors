@@ -13,6 +13,28 @@ behavior and throw the fatal error/exception.
 **If you have never experienced this type of problem, you do not need this project.**
 
 
+## What Gets Retried (and What Doesn't)
+
+A query is only retried if doing so cannot lose data:
+
+| Error | Outside a transaction | Inside a transaction |
+|---|---|---|
+| 1213 (deadlock) | Retried | **Never retried** |
+| 1205 (wait timeout) | Retried | Retried, unless the server has `innodb_rollback_on_timeout` turned on |
+| 1412 (table structure modified) | Retried | Retried |
+| Any other code you add | Retried | **Never retried** |
+
+On a deadlock, MySQL/MariaDB rolls back the *entire* transaction, not just the query which failed. Retrying only 
+that query would succeed, but everything saved earlier in the same transaction would be silently lost. In that 
+case the exception is thrown as usual, so that the whole operation fails and can be tried again. 
+
+Saving a node (or any other entity) happens inside a transaction, so **a deadlock while saving a node will still 
+result in an error.**
+
+**Earlier versions of this module did retry deadlocks inside a transaction.** If you are using a copy from before 
+this change, please update it. If you copied the files into core (instead of using a symlink), be sure to copy them again.
+
+
 ## Installation
 
 
@@ -50,9 +72,8 @@ Add the following just after your $database array is set up:
  * - 1213 = deadlock
  * - 1205 = wait timeout
  * - 1412 = table structure being modified while trying to access
- * [Other, less common transient codes]
- * - 2006 = mysql has gone away
- * - 2013 = lost connection
+ * Do not add 2006 (mysql has gone away) or 2013 (lost connection). The driver does
+ * not reconnect, so the retries would fail as well.
  */
 
 $database['driver'] = 'mysql_retry_on_errors';  // comment-out to use default mysql driver
@@ -67,6 +88,10 @@ $settings['mysql_retry_on_errors'] = array(
 If saving this immediately breaks your site, comment out the `$database['driver']` line, and 
 visit admin/reports/status to check for issues. Mostly commonly the problem will be that
 the new driver files could not be found.
+
+
+Note: a wait timeout (1205) only happens after the server has already waited for `innodb_lock_wait_timeout` seconds
+(50 by default), and every retry can wait that long again. With 3 retries, a page could take more than 3 minutes to fail.
 
 
 ## Usage and Seeing if it Works
