@@ -120,6 +120,7 @@ Credits
 - Created for Backdrop CMS by [Richard Peacock](https://github.com/swampopus)
 - Development sponsored by [FlightPath Academics](https://flightpathacademics.com)
 
+Assisted by AI
 
 
 
